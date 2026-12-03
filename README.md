@@ -1,108 +1,109 @@
-# HybMem-SNN
+# LIF-MNIST: Spiking Accelerator with an Unreliable Weight Memory
 
-An event-driven spiking neural network (SNN) accelerator for MNIST, written in Verilog, with a **hybrid reliable/unreliable weight memory** model. It is trained in PyTorch, verified bit-exactly against a Python model in the Vivado simulator, and synthesised and routed for a Zynq-7020.
+A small spiking neural network (SNN) for MNIST digit classification, implemented in Verilog and verified in Vivado simulation. The project studies what happens to accuracy when part of the weight memory is unreliable, which is the idea behind hybrid reliable/unreliable memories for low-energy accelerators.
 
-## Highlights
+- Trained in PyTorch with surrogate gradients
+- Inference core in about 80 lines of Verilog
+- RTL checked against a bit-exact integer model in Python
+- Bit errors injected into the weight memory image, so the RTL itself stays unchanged
 
-- **96.96%** test accuracy on all 10,000 MNIST images with 8-bit hardware weights.
-- **Event-driven:** weight rows are fetched only for inputs that spike, giving **82.7% fewer weight-row reads** than a dense schedule of the same FSM.
-- **Hybrid memory angle:** each weight bit can be marked reliable or unreliable, and unreliable bits are flipped on read with probability 2^-k. Errors in the four least significant weight bits cost almost no accuracy, so those bits could sit in cheaper, less reliable memory.
-- **Exact verification:** spike counts and cycle counts match the Python model on 100 test images in simulation. A closed-form cycle model reproduces the hardware exactly.
-- **Small:** 7,948 LUTs, 2,009 FFs, 5.5 BRAM tiles, 0 DSPs. Timing is met at 100 MHz (119.6 µs per image, about 8,358 images/s).
+> **Status:** RTL simulation only (Vivado `xsim`). The design has not been synthesized, placed or run on a board.
 
-## Architecture
+## How it works
 
-| Item | Value |
-|---|---|
-| Network | 196 inputs, 64 hidden, 10 outputs (output layer padded to 16) |
-| Input | MNIST downsampled 14x14 (2x2 average), rate coded over T = 16 steps |
-| Spike encoder | Pixel spikes if it exceeds a xorshift32 random byte (identical in Python and Verilog) |
-| Neuron | LIF, leak v - (v >> 4), threshold 64, soft reset, 20-bit membrane |
-| Weights | 8-bit signed, quantised as round(w x 64), clipped to +/-127, in block ROM, eight per word |
-| Schedule | Per step: leak, scan input spikes, then fetch and accumulate the weight row of each spike; scan hidden spikes the same way |
+**Network:** one layer, 784 inputs to 10 leaky integrate-and-fire (LIF) output neurons, run for T = 8 timesteps.
 
-Cycles per image = 1 + 263 T + 16 N_in + 4 N_hid, where N_in and N_hid are the numbers of input and hidden spikes. The mean over the test set is 11,965 cycles.
+```
+input   each pixel fires a spike with probability pixel/255, independently at every timestep
+neuron  v <- (v + sum of weights of spiking inputs) - (v >> 3)      integrate and leak
+        if v >= threshold: emit a spike, v <- v - threshold         fire and soft reset
+output  the neuron with the most spikes after T timesteps is the predicted digit
+```
 
-### Hybrid weight memory
+**Training** (`train.py`): the spike step is not differentiable, so the forward pass uses the hard threshold and the backward pass uses the derivative of a sigmoid (surrogate gradient). The loss is cross-entropy on the output spike counts, trained through time. Weights are then quantized to signed 8-bit integers. The firing threshold is scaled together with the weights (the LIF dynamics are scale-equivariant) and saved to `th.mem`.
 
-Two registers configure the error injector in the RTL:
+**Hardware** (`snn.v`): each timestep the core steps through the 784 pixels, one per clock cycle. The memory word for a pixel holds the 10 signed 8-bit weights for that pixel, and the accumulation is gated by the input spike, so a non-spiking pixel adds nothing. One extra cycle per timestep applies leak, threshold, spike and soft reset to all 10 neurons. One image takes `8 x 785 + 1 = 6281` clock cycles.
 
-- `noisy_mask`: which of the eight weight bits are unreliable.
-- `ber_sel` (k): the bit-flip probability per read is 2^-k.
+**Unreliable memory:** the lowest `N` bits of every 8-bit weight are unreliable, and each of those bits is flipped with probability `BER`. The flips are applied in Python when `weights.mem` is written, so the hardware simply reads a corrupted memory.
 
-The testbench runs six configurations (clean, all bits noisy at three rates, and two LSB-only settings).
+## Results
+
+Accuracy on the first 200 MNIST test images, with the weights corrupted as described above. The Python column is the software integer model; the `xsim` column is the Verilog RTL simulated in Vivado.
+
+| Unreliable bits (of 8) | Flip probability | Python int8 model | Vivado xsim |
+|---|---|---|---|
+| 2 | 0.0 | 93.50 % | 93.50 % |
+| 2 | 0.1 | 94.50 % | 94.50 % |
+| 2 | 0.25 | 92.50 % | 92.50 % |
+| 2 | 0.5 | 93.00 % | 93.00 % |
+| 2 | 1.0 | 92.00 % | 92.00 % |
+| 4 | 0.25 | 91.00 % | 91.00 % |
+| 8 | 0.25 | 21.00 % | 21.00 % |
+
+- The RTL and the software model agree on every row, which verifies the Verilog.
+- Errors confined to the low-order bits barely change accuracy, even when those bits flip every time. A flip in the two lowest bits changes a weight by at most 3 out of a range of +/-127.
+- When all eight bits are unreliable, which includes the sign bit and the high bits, accuracy collapses.
+- With only 200 test images, one image is 0.5 %, so differences of one or two points are within noise.
 
 ## Repository layout
 
 | File | Purpose |
 |---|---|
-| `train_mnist_export.py` | Downloads MNIST, trains with surrogate gradients, quantises, and exports `weights_init.vh`, `test_data.vh` and `model_weights.npz` |
-| `analysis_report.py` | Accuracy, event statistics, per-digit results, weight-precision, time-step and noise sweeps; writes tables, CSVs and figures to `results/` |
-| `snn_accel.v` | The accelerator |
-| `tb_snn_accel.v` | Self-checking testbench (prints `RESULT: PASS` when every count and cycle matches) |
-| `run_sim.tcl` | Creates a Vivado project and runs the simulation |
-| `synth_report.tcl` | Out-of-context synthesis and place-and-route with utilisation, timing and power reports in `synth_out/` |
+| `train.py` | Trains the LIF network, quantizes it, injects bit errors, writes the `.mem` files |
+| `snn.v` | The accelerator (Verilog) |
+| `tb_snn.v` | Testbench: feeds spike frames and prints accuracy |
+| `report.py` | Sweeps the bit-error settings, runs `xsim` for each and writes `report.md` |
+| `run.tcl` | Batch script for `xsim` |
+| `Makefile` | Shortcuts for Linux/macOS |
+
+`train.py` generates `weights.mem`, `images.mem`, `labels.mem` and `th.mem`, and caches the trained weights in `w.npy`.
 
 ## Requirements
 
-- Python 3 with `numpy` and `torch`
-- Vivado (the free WebPACK edition is enough), tested with 2025.2.1
+- Python 3 with `numpy`, `torch` and `torchvision` (MNIST is downloaded automatically)
+- Xilinx Vivado with the `xsim` simulator (developed with Vivado 2025.2)
+
+## Run it
+
+**1. Train and export** (any terminal with the Python environment active):
 
 ```bash
-pip install numpy torch
+pip install numpy torch torchvision
+python train.py                       # default: 2 unreliable bits, flip probability 0.25
+python train.py --lsb 4 --ber 0.25    # 4 unreliable bits
+python train.py --ber 0               # error-free baseline
 ```
 
-## How to run
+The last line printed is the accuracy of the int8 model. Options: `--lsb` (number of unreliable low bits), `--ber` (flip probability), `--imgs` (number of test images exported, must match `IMGS` in `tb_snn.v`).
 
-1. **Train and export** (downloads MNIST automatically):
+**2. Simulate in Vivado.** Run these from the project folder, after loading the Vivado environment (`settings64.bat` on Windows, `settings64.sh` on Linux):
 
-   ```bash
-   python train_mnist_export.py
-   ```
+```bash
+xvlog snn.v tb_snn.v
+xelab -debug typical tb_snn -s tb_sim
+xsim tb_sim -tclbatch run.tcl
+```
 
-2. **Analysis and figures** (add `--quick` for a fast run):
+The testbench prints a line like `accuracy = 185 / 200 = 92.50 %`. It must equal the accuracy printed by `train.py` for the same settings.
 
-   ```bash
-   python analysis_report.py
-   ```
+After changing the bit-error settings you only need to re-run `train.py` and the `xsim` line, because `xsim` re-reads `weights.mem` on every run.
 
-3. **Simulate the RTL.** In the Vivado Tcl Shell, from the project folder:
+**3. Sweep several settings and get a table.** Run this from a shell where both Python and the Vivado tools are available:
 
-   ```tcl
-   source run_sim.tcl
-   ```
+```bash
+python report.py
+```
 
-   Expect `RESULT: PASS`.
-
-4. **Synthesise and route:**
-
-   ```tcl
-   source synth_report.tcl
-   ```
-
-   Set the part and clock with the `PART` and `CLK_NS` environment variables. The default is `xc7z020clg400-1` at 10 ns.
-
-## Results
-
-Routed on the xc7z020clg400-1 with a 10 ns clock constraint (out of context, no I/O constraints):
-
-| Metric | Value |
-|---|---|
-| LUTs | 7,948 of 53,200 (14.94%) |
-| Flip-flops | 2,009 of 106,400 (1.89%) |
-| Block RAM | 5.5 of 140 tiles (3.93%) |
-| DSP blocks | 0 |
-| Worst setup slack at 100 MHz | +0.536 ns |
-| Worst hold slack | +0.143 ns |
-| Estimated maximum clock | about 105.7 MHz |
-| Power (vectorless estimate) | 0.228 W (0.124 W dynamic) |
+It writes `report.md`.
 
 ## Limitations
 
-- The longest path goes through the error injector, which only exists to model unreliable cells, so the clock figure reflects the experiment and not a production design.
-- Power uses default switching activity and cannot show the benefit of skipping silent pixels.
-- The Python noise model flips bits independently while the RTL injector uses rotated copies of one random word, so noise results agree in trend but not bit for bit. Accuracy figures come from the Python model.
-- Results come from a single training run (seed 0). The precision sweep quantises the trained network after training and does not retrain.
-- The dense reference used for the read-saving figure is a hypothetical variant of the same FSM, not a separate design.
+- Simulation only: no synthesis, implementation, timing or resource numbers yet.
+- The cycle count is fixed at 6281 per image. The counter visits every pixel, so only the arithmetic is skipped for non-spiking inputs, not the cycles.
+- The `spikes` port is 784 bits wide, which is practical in simulation but not as chip pins. A hardware version would stream each spike frame in.
+- Single-layer network, evaluated on 200 test images.
+- Bit errors are applied once to the stored weights, not randomly on every memory read.
 
+## License
 
+Add a license of your choice (for example MIT) before publishing.
